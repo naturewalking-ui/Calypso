@@ -46,7 +46,7 @@ class config:
     # Stable Diffusion Checkpoint Selection
     SD_MODEL = ""
     INSWAPPER_MODEL = "inswapper_128.onnx"
-    SOURCE_FACE_IMAGE = "calypso.png" 
+    SOURCE_FACE_IMAGE = "calypso.jpeg" 
     LOG_FILE = BASE_DIR / "logs" / "emotion_engine.log"
     SD_URL = "http://127.0.0.1:7860"
     SD_STEPS = 25
