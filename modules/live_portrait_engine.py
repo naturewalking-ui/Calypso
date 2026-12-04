@@ -1,25 +1,28 @@
 # modules/live_portrait_engine.py
 """
-FasterLivePortrait + JoyVASA Real-Time Neural Portrait Engine for Calypso.
+FasterLivePortrait + JoyVASA Real-Time Neural Portrait Engine for Scarlett.
 
 Architecture:
-1. Single Canonical Driver Portrait (`diffusion_models/calypso.png`):
-   - Extracts and caches Calypso's 3D appearance feature volume (`appearance_feature_extractor.onnx`,
+1. Single Canonical Driver Portrait (`diffusion_models/scarlett.png`):
+   - Extracts and caches Scarlett's 3D appearance feature volume (`appearance_feature_extractor.onnx`,
      shape `[1, 32, 16, 64, 64]`) and canonical 21-point 3D implicit keypoints (`motion_extractor.onnx`)
      once at startup.
 2. Full ONNX + CUDA FP16 FasterLivePortrait Synthesis Pipeline (`liveportrait_models/`):
-   - `stitching_eye.onnx`: Neural eye retargeting network driving anatomical upper/lower eyelid
-     blinking, emotional squints, and wide-eyed states.
-   - `stitching_lip.onnx`: Neural lip retargeting network driven by real-time JoyVASA acoustic
-     formant/vowel decomposition from `AudioEngine.get_vis_snapshot()`.
-   - `stitching.onnx`: Neural stitching network locking neck/shoulder/hairline boundaries.
+   - `stitching_eye.onnx`: Neural eye retargeting network driving anatomical asymmetric eyelid
+     blinking and subtle attentive/warm micro-expressions (with zero-delta baseline subtraction).
+   - `stitching_lip.onnx` + 3D Mandibular Oral-Depth Rig: Uses masked `stitching_lip.onnx` closure
+     for a softly-closed idle listening pose and bilabial consonant seals (`m`/`b`/`p`), paired with
+     negative-Z oral-cavity depth (`kp 19 -dz`), anchored upper-lip teeth height (`kp 20`), and
+     F1/F2 vowel corner shaping (`kp 17`/`18`) to eliminate LivePortrait's "wall of teeth" stretch.
    - `warping_spade-fix.onnx`: Volumetric 3D dense-motion + SPADE generator executed in FP16 on CUDA
-     (via PyTorch CUDA graph runner or ONNX Runtime) inside a non-blocking background worker thread,
-     yielding automatically whenever `gpu_vram_lock` is held by heavy SDXL or MusicGen jobs.
-3. Unified Emotional Landscape & Dynamic Studio Backdrop:
-   - Smoothly interpolates 3D facial expression & head-pose presets across all 40+ Emotion Engine tiers.
-   - Dynamically illuminates Calypso's studio backdrop and vocal-reactive rim halo using the active
-     emotional color palette (`EMOTION_SPECTRUM_PALETTE`).
+     inside a non-blocking background worker thread, yielding automatically whenever `gpu_vram_lock`
+     is held by heavy SDXL, Kokoro, Whisper, or MusicGen jobs.
+3. Unified Default Behavioral Profile & Dynamic Studio Backdrop:
+   - Focuses all motion physics on a single finely calibrated behavioral rig (`DEFAULT_PORTRAIT_PROFILE`)
+     featuring spring-smoothed stochastic head poise, non-repeating multi-harmonic drift, somatic
+     breathing, and phrase-level conversational prosody/momentum without `stitching.onnx` neck clamping.
+   - Computes a dynamic hair-preserving studio matte per neural frame and illuminates Scarlett's
+     backdrop using the active emotional color palette (`EMOTION_STUDIO_PALETTE`).
 """
 
 import logging
@@ -29,7 +32,7 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -39,7 +42,7 @@ from modules.audio import AudioEngine
 from modules.config import config
 from modules.gpu_lock import gpu_vram_lock
 
-logger = logging.getLogger("Calypso.LivePortrait")
+logger = logging.getLogger("Scarlett.LivePortrait")
 
 try:
     import onnx
@@ -92,86 +95,68 @@ EMOTION_STUDIO_PALETTE: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, in
     "dream_state": ((168, 85, 247), (56, 189, 248)),
     "romantic": ((244, 63, 94), (245, 158, 11)),
     "intimate": ((251, 113, 133), (244, 114, 182)),
-#    "flirty": ((236, 72, 153), (251, 191, 36)),
-#    "bashful": ((249, 168, 212), (244, 114, 182)),
     "empathetic": ((244, 114, 182), (56, 189, 248)),
     "enlightened": ((250, 204, 21), (52, 211, 153)),
-#    "jealous": ((21, 128, 61), (234, 179, 8)),
     "satirical": ((225, 29, 72), (251, 146, 60)),
-#    "relaxed": ((45, 212, 191), (56, 189, 248)),
-#    "playful": ((245, 158, 11), (236, 72, 153)),
-#    "attentive": ((14, 165, 233), (45, 212, 191)),
     "sarcastic": ((132, 204, 22), (234, 179, 8)),
     "nostalgic": ((217, 119, 6), (244, 63, 94)),
     "dejected": ((71, 85, 105), (100, 116, 139)),
     "annoyed": ((248, 113, 113), (245, 158, 11)),
-#    "flattened": ((107, 114, 128), (156, 163, 175)),
     "ambiguous": ((147, 51, 234), (236, 72, 153)),
-#    "defiant": ((220, 38, 38), (249, 115, 22)),
     "wonder": ((192, 132, 252), (250, 204, 21)),
     "eutierria": ((16, 185, 129), (45, 212, 191)),
     "gemma": ((129, 140, 248), (56, 189, 248)),
-#    "gemma4": ((129, 140, 248), (56, 189, 248)),
-#    "hysterical": ((251, 191, 36), (239, 68, 68)),
+    "hysterical": ((251, 191, 36), (239, 68, 68)),
     "focused": ((2, 132, 199), (56, 189, 248)),
-#    "focussed": ((2, 132, 199), (56, 189, 248)),
     "autonomous": ((168, 85, 247), (236, 72, 153)),
-#    "metasarcastic": ((163, 230, 53), (245, 158, 11)),
-#    "reminisent": ((180, 83, 9), (245, 158, 11)),
-#    "trump": ((234, 88, 12), (239, 68, 68)),
     "subservient": ((148, 163, 184), (203, 213, 225)),
     "apoplectic": ((185, 28, 28), (250, 204, 21)),
     "skeptical": ((249, 115, 22), (234, 179, 8)),
     "countess_lovelace": ((192, 132, 252), (56, 189, 248)),
 }
 
-# 3D Neural Expression & Pose Presets for calypso.png:
-# Fields: (smile, brow_lift, eye_close_l, eye_close_r, eye_widen, pitch_deg, yaw_deg, roll_deg, resting_lip_open)
-EMOTION_NEURAL_PRESETS: Dict[str, Tuple[float, float, float, float, float, float, float, float, float]] = {
-                         #smile   brow  clsL  clsR  wdn    ptch  yaw   rol  lipopn 
-    "neutral":           ( 0.00,  0.00, 0.00, 0.00, 0.00,  0.0,  0.0,  0.0, 0.00),
-    "happy":             ( 0.65,  0.20, 0.00, 0.00, 0.00, -1.0,  0.0,  1.2, 0.02),
-    "excited":           ( 0.80,  0.45, 0.00, 0.00, 0.14, -2.0,  0.5,  1.5, 0.05),
-    "warm":              ( 0.50,  0.15, 0.00, 0.00, 0.00,  0.0,  0.0,  1.8, 0.01),
-#    "romantic":          ( 0.40,  0.10, 0.09, 0.09, 0.00,  1.0, -1.0,  2.4, 0.02),
-    "intimate":          ( 0.10,  0.05, 0.01, 0.01, 0.00,  1.5, -0.8,  2.0, 0.03),
-#    "flirty":            ( 0.58,  0.25, 0.09, 0.03, 0.02,  1.2,  1.8, -2.8, 0.02),
-#    "bashful":           ( 0.35,  0.10, 0.11, 0.11, 0.00,  3.2, -2.5,  2.2, 0.00),
-    "curious":           ( 0.15,  0.42, 0.00, 0.00, 0.20, -1.2,  1.5,  3.2, 0.02),
-    "inquiry":           ( 0.10,  0.38, 0.00, 0.00, 0.08, -1.0, -1.5, -2.8, 0.01),
-    "thoughtful":        ( 0.05,  0.12, 0.04, 0.04, 0.00,  2.2, -2.2,  1.5, 0.00),
-    "sad":               (-0.45, -0.25, 0.05, 0.05, 0.00,  3.8, -1.0, -1.5, 0.00),
-    "somber":            (-0.30, -0.15, 0.06, 0.06, 0.00,  2.8,  0.0, -1.0, 0.00),
-    "dejected":          (-0.52, -0.30, 0.06, 0.06, 0.00,  4.5, -1.5, -2.0, 0.00),
-    "furious":           (-0.40, -0.55, 0.11, 0.11, 0.04, -2.2,  0.0,  0.0, 0.04),
-    "annoyed":           (-0.28, -0.35, 0.10, 0.10, 0.00, -1.2,  1.5, -1.5, 0.00),
-#    "apoplectic":        (-0.45, -0.60, 0.08, 0.08, 0.08, -2.5,  0.0,  0.5, 0.05),
-#    "defiant":           (-0.20, -0.30, 0.07, 0.07, 0.02, -2.8,  1.2, -1.2, 0.00),
-    "skeptical":         (-0.10,  0.22, 0.13, 0.02, 0.00, -0.8,  2.0, -2.4, 0.00),
-    "sarcastic":         ( 0.28,  0.20, 0.11, 0.03, 0.00, -1.2, -1.8,  2.2, 0.01),
-    "satirical":         ( 0.38,  0.25, 0.09, 0.02, 0.02, -1.0,  1.6, -2.0, 0.02),
-#    "metasarcastic":     ( 0.32,  0.22, 0.03, 0.12, 0.00, -1.4, -2.0,  2.5, 0.01),
-    "sleepy":            ( 0.00,  0.00, 0.05, 0.05, 0.00,  0.0,  0.0,  0.0, 0.00),
-    "dream_state":       ( 0.15,  0.00, 0.30, 0.30, 0.00,  2.0, -1.0,  2.5, 0.01),
-#    "relaxed":           ( 0.32,  0.08, 0.06, 0.06, 0.00,  0.5,  0.0,  1.2, 0.00),
-#    "playful":           ( 0.62,  0.30, 0.04, 0.09, 0.04, -1.0,  1.5, -2.5, 0.03),
-#    "attentive":         ( 0.18,  0.24, 0.00, 0.00, 0.06, -0.8,  0.0,  0.8, 0.00),
-    "empathetic":        ( 0.35,  0.18, 0.00, 0.00, 0.00,  1.0, -1.0,  2.4, 0.01),
-    "enlightened":       ( 0.45,  0.32, 0.00, 0.00, 0.08, -1.8,  0.0,  0.5, 0.02),
-    "wonder":            ( 0.40,  0.48, 0.00, 0.00, 0.15, -2.2,  0.5,  1.5, 0.05),
-    "eutierria":         ( 0.48,  0.18, 0.02, 0.02, 0.02, -0.8,  0.0,  1.0, 0.01),
-    "nostalgic":         ( 0.25,  0.10, 0.08, 0.08, 0.00,  1.8, -1.8,  1.8, 0.00),
-#    "reminisent":        ( 0.25,  0.10, 0.08, 0.08, 0.00,  1.8, -1.8,  1.8, 0.00),
-#    "jealous":           (-0.22, -0.25, 0.10, 0.10, 0.00,  0.8, -2.2, -1.2, 0.00),
-#    "flattened":         ( 0.00, -0.08, 0.08, 0.08, 0.00,  1.0,  0.0,  0.0, 0.00),
-    "ambiguous":         ( 0.12,  0.15, 0.05, 0.09, 0.00,  0.5,  1.5, -1.5, 0.00),
-    "gemma":             ( 0.30,  0.20, 0.00, 0.00, 0.05, -0.8,  0.5,  1.0, 0.01),
-#    "gemma4":            ( 0.30,  0.20, 0.00, 0.00, 0.05, -0.8,  0.5,  1.0, 0.01),
-    "hysterical":        ( 0.85,  0.50, 0.00, 0.00, 0.16, -2.5,  1.0, -2.0, 0.06),
-    "focused":           ( 0.05, -0.12, 0.04, 0.04, 0.02, -0.5,  0.0,  0.0, 0.00),
-#    "focussed":          ( 0.05, -0.12, 0.04, 0.04, 0.02, -0.5,  0.0,  0.0, 0.00),
-    "autonomous":        ( 0.15,  0.12, 0.00, 0.00, 0.06, -1.0,  0.0,  0.0, 0.00),
-#    "countess_lovelace": ( 0.35,  0.25, 0.04, 0.04, 0.02, -1.5,  1.0,  1.2, 0.01),
+# Canonical Single-Profile Behavioral Rig Parameters for `scarlett.png`
+DEFAULT_PORTRAIT_PROFILE: Dict[str, Any] = {
+    # Stochastic listening poise bounds (smoothly wandered every 3.2 - 6.8s)
+    "idle_pitch_range_deg": (-2.2, 2.4),
+    "idle_yaw_range_deg": (-4.8, 4.8),
+    "idle_roll_range_deg": (-3.4, 3.4),
+    "idle_tx_range": (-0.010, 0.010),
+    "idle_ty_range": (-0.006, 0.006),
+
+    # Continuous non-repeating micro-drift & somatic breathing (~14 breaths/min)
+    "drift_pitch_deg": 1.05,
+    "drift_yaw_deg": 1.65,
+    "drift_roll_deg": 1.15,
+    "breath_rate_rad": 1.48,       # ~4.25s natural respiratory cycle
+    "breath_pitch_deg": 0.85,
+    "breath_ty": 0.0036,
+
+    # Conversational speech prosody & syllable accent head follow-through
+    "speech_nod_accent_deg": 2.35,  # Downward emphasis nod on stressed syllables
+    "speech_pitch_lift_deg": -0.90, # Slight attentive lift while speaking
+    "speech_yaw_sway_deg": 2.80,    # Fluid conversational horizontal cadence
+    "speech_roll_sway_deg": 2.20,   # Expressive conversational head tilt
+    "speech_ty_accent": 0.0032,
+
+    # Anatomical eyelid & gaze micro-expression bounds (`stitching_eye.onnx`)
+    "blink_close_max": 0.39,        # Full upper-to-lower lid closure
+    "soft_squint_max": 0.042,       # Subtle warm cheek/lower-lid engagement
+    "attentive_widen_max": 0.024,   # Gentle engagement without startled look
+
+    # 3D Mandibular, Oral-Depth & Lip-Closure Articulation Bounds
+    "lip_close_idle": 0.105,        # Softly closed resting/listening lip seal via `stitching_lip.onnx`
+    "lip_part_origin_u": 0.18,      # Aperture point matching `scarlett.png`'s native slightly-parted lips
+    "jaw_open_dy_max": 0.0185,      # Mandibular downward travel (`kp 19 +dy`) without upper-lip snarl
+    "jaw_oral_dz_depth": 0.0088,    # Negative-Z depth shift (`kp 19 -dz`) into dark oral cavity (prevents wall of teeth)
+    "upper_lip_follow_dy": 0.0020,  # Subtle downward upper-lip anchor (`kp 20 +dy`) keeping upper teeth natural height
+    "jawline_follow_dy": 0.0024,    # Lower chin/jawline follow-through (`kp 7`, `kp 3`)
+    "vowel_round_dx_max": 0.0064,   # Inward corner rounding (`kp 17/18`) on back vowels ('oo', 'oh', 'w')
+    "vowel_round_dz_push": 0.0024,  # Subtle forward lip protrusion (`-dz`) on rounded vowels
+    "vowel_spread_dx_max": 0.0044,  # Gentle lateral corner spread (`kp 17/18`) on bright front vowels ('ee', 'eh')
+
+    # Boundary stitching blend (0.0 = full natural head/neck/hair freedom; 1.0 = locked silhouette)
+    "stitch_blend": 0.0,
 }
 
 
@@ -336,9 +321,18 @@ class _TorchCUDAWarpingSpade:
 
 class LivePortraitEngine:
     """
-    Real-time FasterLivePortrait + JoyVASA animator driving `diffusion_models/calypso.png`
-    across Calypso's live TTS voice stream and emotional landscape.
+    Real-time FasterLivePortrait + JoyVASA animator driving `diffusion_models/scarlett.png`
+    with a single fluid behavioral profile across Scarlett's live TTS voice stream.
     """
+
+    _DILATE_15 = np.ones((15, 15), dtype=np.uint8)
+    _DILATE_9 = np.ones((9, 9), dtype=np.uint8)
+    # Isolates `stitching_lip.onnx` strictly to mouth & jaw keypoints (3, 7, 17, 18, 19, 20)
+    # so lip retargeting never leaks crosstalk onto eyelid keypoint 14 or forehead keypoints.
+    _LIP_KP_MASK = np.array(
+        [[[1.0 if k in (3, 7, 17, 18, 19, 20) else 0.0] for k in range(21)]],
+        dtype=np.float32,
+    )
 
     def __init__(
         self,
@@ -356,10 +350,11 @@ class LivePortraitEngine:
         )
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.symbolic_fallback_cb = symbolic_fallback_cb
+        self.profile = dict(DEFAULT_PORTRAIT_PROFILE)
 
-        # Primary canonical portrait: diffusion_models/calypso.png
+        # Primary canonical portrait: diffusion_models/scarlett.png
         primary_face = getattr(config, "DIFFUSION_MODELS_DIR", config.BASE_DIR / "diffusion_models") / getattr(
-            config, "SOURCE_FACE_IMAGE", "calypso.png"
+            config, "SOURCE_FACE_IMAGE", "scarlett.png"
         )
         if not primary_face.is_file():
             primary_face = self.driver_dir / "neutral.png"
@@ -370,7 +365,7 @@ class LivePortraitEngine:
         self.current_emotion = "neutral"
         self.native_size = (512, 512)
 
-        # Canonical source portrait state (extracted once from calypso.png)
+        # Canonical source portrait state (extracted once from scarlett.png)
         self._base_rgb_512: Optional[np.ndarray] = None
         self._ext_bg_mask: Optional[np.ndarray] = None
         self._halo_grid: Optional[np.ndarray] = None
@@ -391,27 +386,43 @@ class LivePortraitEngine:
         self._d_lip_zero: Optional[np.ndarray] = None
         self._d_eye_zero: Optional[np.ndarray] = None
 
-        # Real-time smoothed viseme, blink, pose, and studio palette state
-        self._jaw_open = 0.0
-        self._lip_spread = 0.0
+        # Real-time smoothed viseme & conversational prosody state
+        self._jaw_open = 0.0          # Unified mouth aperture u in [0..1] (0.0 = softly closed rest)
+        self._vowel_round = 0.0       # Back-vowel lip rounding [0..1] ('oo', 'oh', 'w')
+        self._vowel_spread = 0.0      # Front-vowel lateral corner spread [0..1] ('ee', 'ih', 'eh')
+        self._vocal_peak_ref = 0.065  # Phrase-adaptive RMS normalizer (volume & voice invariant)
         self._speaking = False
+        self._speech_presence = 0.0   # Phrase-level smooth speech envelope [0..1]
+        self._vocal_accent = 0.0      # Syllable-stress emphasis envelope [0..1]
+        self._jaw_baseline = 0.0
 
+        # Critically-damped stochastic head poise state: [pitch, yaw, roll, tx, ty]
+        self._poise_cur = np.zeros(5, dtype=np.float32)
+        self._poise_vel = np.zeros(5, dtype=np.float32)
+        self._poise_tgt = np.zeros(5, dtype=np.float32)
+        self._next_poise_shift = time.time() + random.uniform(1.8, 3.8)
+        self._phase_seed = random.uniform(0.0, 100.0)
+        self._last_step_time = time.time()
+
+        # Anatomical asymmetric blink & subtle gaze engagement state
         self._last_blink_time = time.time()
-        self._next_blink_interval = random.uniform(2.6, 5.2)
-        self._blink_phase = 0.0
+        self._next_blink_interval = random.uniform(2.4, 5.2)
+        self._blink_start_time = 0.0
+        self._blink_duration = 0.165
         self._is_blinking = False
         self._double_blink_pending = False
-
-        # Smoothed emotional expression state:
-        # [smile, brow, eye_l, eye_r, eye_widen, pitch_off, yaw_off, roll_off, rest_lip]
-        self._cur_emo_vec = np.zeros(9, dtype=np.float32)
-        self._tgt_emo_vec = np.zeros(9, dtype=np.float32)
+        self._eye_squint_cur = 0.0
+        self._eye_widen_cur = 0.0
 
         # Smoothed studio background colors
         self._cur_bg_low = np.array([16.0, 185.0, 129.0], dtype=np.float32)
-        self._cur_bg_high = np.array([56.0, 189.0, 248.0], dtype=np.float32)
+        self._cur_bg_high = np.array([56.0, 189, 248.0], dtype=np.float32)
         self._tgt_bg_low = self._cur_bg_low.copy()
         self._tgt_bg_high = self._cur_bg_high.copy()
+
+        # Preallocated FFT window for 1024-sample viseme snapshots
+        self._fft_window_1024 = np.hanning(1024).astype(np.float32)
+        self._fft_norm_1024 = float(max(1.0, 0.5 * np.sum(self._fft_window_1024)))
 
         # ONNX sessions & CUDA FP16 SPADE warper
         self.onnx_ready = False
@@ -422,6 +433,7 @@ class LivePortraitEngine:
         self._frame_lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._latest_neural_rgb: Optional[np.ndarray] = None
+        self._latest_bg_mask: Optional[np.ndarray] = None
         self._last_rendered_xd: Optional[np.ndarray] = None
         self._worker_thread: Optional[threading.Thread] = None
 
@@ -434,13 +446,14 @@ class LivePortraitEngine:
         return all((self.models_dir / fname).is_file() for fname in REQUIRED_ONNX_FILES)
 
     def _init_primary_portrait_and_onnx(self):
-        # 1. Load primary portrait (diffusion_models/calypso.png) and compute studio backdrop matte
+        # 1. Load primary portrait (diffusion_models/scarlett.png) and compute initial studio backdrop matte
         if self.primary_portrait_path and self.primary_portrait_path.is_file():
             pil_img = Image.open(self.primary_portrait_path).convert("RGB")
             img_512 = pil_img.resize(self.native_size, Image.LANCZOS)
             self._base_rgb_512 = np.asarray(img_512, dtype=np.uint8)
             self._latest_neural_rgb = self._base_rgb_512.copy()
             self._ext_bg_mask = self._compute_exterior_studio_mask(self._base_rgb_512)
+            self._latest_bg_mask = self._ext_bg_mask
 
             yy, xx = np.meshgrid(
                 np.linspace(-1.0, 1.0, 512, dtype=np.float32),
@@ -486,7 +499,7 @@ class LivePortraitEngine:
                 )
                 logger.info(f"[LivePortrait] Initialized ONNX Runtime SPADE Warper ({active_providers}).")
 
-            # 3. Extract canonical 3D appearance volume & keypoints once for calypso.png
+            # 3. Extract canonical 3D appearance volume & keypoints once for scarlett.png
             if pil_img is not None:
                 img_256 = np.asarray(pil_img.resize((256, 256), Image.LANCZOS), dtype=np.float32) / 255.0
                 inp_256 = img_256.transpose(2, 0, 1)[None, ...]
@@ -534,40 +547,63 @@ class LivePortraitEngine:
                     None, {"input": np.concatenate([xs_flat, np.zeros((1, 3), dtype=np.float32)], axis=1)}
                 )[0].reshape(1, 21, 3)
 
-                # Warm up the neural generator with Calypso's neutral pose
-                self._latest_neural_rgb = self._run_spade_generator(self._x_s)
+                # Warm up the neural generator with Scarlett's softly-closed idle listening pose
+                x_s_idle = self._x_s + self._compute_mouth_delta(0.0, 0.0, 0.0)
+                with gpu_vram_lock:
+                    self._latest_neural_rgb = self._run_spade_generator(x_s_idle)
                 self._ext_bg_mask = self._compute_exterior_studio_mask(self._latest_neural_rgb)
-                self._last_rendered_xd = self._x_s.copy()
+                self._latest_bg_mask = self._ext_bg_mask
+                self._last_rendered_xd = x_s_idle.copy()
 
             self.onnx_ready = True
             logger.info(
-                f"[LivePortrait] Ready with primary driver '{self.primary_portrait_path.name}' "
+                f"[LivePortrait] Ready with canonical single-profile rig on '{self.primary_portrait_path.name}' "
                 f"(CUDA FP16={self._cuda_warper is not None})."
             )
         except Exception as e:
             logger.warning(f"[LivePortrait] ONNX pipeline initialization error: {e}", exc_info=True)
             self.onnx_ready = False
 
-    @staticmethod
-    def _compute_exterior_studio_mask(rgb_512: np.ndarray) -> np.ndarray:
+    @classmethod
+    def _compute_exterior_studio_mask(cls, rgb_512: np.ndarray) -> np.ndarray:
         """
-        Computes a smooth Gaussian-feathered mask of the exterior studio backdrop using
-        connected-component `FLOODFILL_FIXED_RANGE` seeded from the top corners, so Calypso's
-        interior face, eyes, hair wisps, and dress are 100% protected.
+        Computes a dynamic, hair-wisp-preserving studio backdrop matte (~0.5ms) for `rgb_512`.
+        Combines downsampled top-corner floodfill with chroma-proximity feathering against the
+        studio backdrop so Scarlett's moving hair, face, necklace, and red dress never ghost or clip.
         """
         img_u8 = rgb_512.astype(np.uint8)
-        h, w = img_u8.shape[:2]
-        ff_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
-        tol = (24, 14, 18)
+        small = cv2.resize(img_u8, (128, 128), interpolation=cv2.INTER_AREA)
+        ff = np.zeros((130, 130), dtype=np.uint8)
+        tol = (28, 18, 22)
         flags = 4 | (255 << 8) | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE
         try:
-            cv2.floodFill(img_u8, ff_mask, (4, 4), 0, tol, tol, flags=flags)
-            cv2.floodFill(img_u8, ff_mask, (w - 5, 4), 0, tol, tol, flags=flags)
+            cv2.floodFill(small, ff, (2, 2), 0, tol, tol, flags=flags)
+            cv2.floodFill(small, ff, (125, 2), 0, tol, tol, flags=flags)
         except Exception:
             pass
-        ext = (ff_mask[1:-1, 1:-1] > 0).astype(np.float32)
-        ext_soft = cv2.GaussianBlur(ext, (19, 19), 5.5)
-        return ext_soft[..., None]
+
+        ext_128 = (ff[1:-1, 1:-1] > 0).astype(np.uint8)
+        bg_ref = 0.5 * (small[2, 2].astype(np.float32) + small[2, 125].astype(np.float32))
+
+        # Capture any small studio pockets enclosed inside outer hair loops near the silhouette
+        near_ext = cv2.dilate(ext_128, cls._DILATE_15) > 0
+        color_dist_128 = np.linalg.norm(small.astype(np.float32) - bg_ref[None, None, :], axis=2)
+        pocket = near_ext & (color_dist_128 < 28.0)
+        full_128 = np.where(
+            ext_128 > 0,
+            1.0,
+            np.where(pocket, np.clip((28.0 - color_dist_128) / 12.0, 0.0, 1.0), 0.0),
+        ).astype(np.float32)
+
+        ext_512 = cv2.resize(full_128, (512, 512), interpolation=cv2.INTER_LINEAR)
+        dist_512 = np.linalg.norm(img_u8.astype(np.float32) - bg_ref[None, None, :], axis=2)
+        chroma_matte = np.clip((34.0 - dist_512) / 18.0, 0.0, 1.0)
+        soft_512 = cv2.GaussianBlur(ext_512, (15, 15), 4.0)
+        refined = np.maximum(
+            soft_512 * 0.85,
+            np.minimum(cv2.dilate(ext_512, cls._DILATE_9), chroma_matte),
+        )
+        return cv2.GaussianBlur(refined, (9, 9), 2.2)[..., None]
 
     @classmethod
     def download_onnx_models(cls, progress_cb: Optional[Callable[[str], None]] = None) -> Tuple[bool, str]:
@@ -646,23 +682,84 @@ class LivePortraitEngine:
 
     def _retarget_eye(self, e_left: float, e_right: float, e_widen: float) -> np.ndarray:
         sess_eye = self._ort_sessions.get("stitching_eye.onnx")
-        if sess_eye is None or self._x_s is None:
+        if sess_eye is None or self._x_s is None or self._d_eye_zero is None:
+            return np.zeros((1, 21, 3), dtype=np.float32)
+        if e_left < 1e-3 and e_right < 1e-3 and e_widen < 1e-3:
             return np.zeros((1, 21, 3), dtype=np.float32)
         c_eye = np.array([[float(e_left), float(e_right), float(e_widen)]], dtype=np.float32)
         eye_in = np.concatenate([self._x_s.reshape(1, 63), c_eye], axis=1)
         d_eye = sess_eye.run(None, {"input": eye_in})[0].reshape(1, 21, 3)
-        if e_left < 0.01 and e_right < 0.01 and e_widen < 0.01 and self._d_eye_zero is not None:
-            return np.zeros((1, 21, 3), dtype=np.float32)
-        return d_eye
+        return d_eye - self._d_eye_zero
 
-    def _retarget_lip(self, lip_pucker: float, lip_open: float) -> np.ndarray:
+    def _retarget_lip(self, lip_close: float, lip_open: float = 0.0) -> np.ndarray:
+        """
+        Runs `stitching_lip.onnx` (where `c_lip[0]` drives anatomical lip closure and `c_lip[1]`
+        drives opening) masked strictly to mouth & jaw keypoints to prevent eyelid crosstalk.
+        """
         sess_lip = self._ort_sessions.get("stitching_lip.onnx")
         if sess_lip is None or self._x_s is None or self._d_lip_zero is None:
             return np.zeros((1, 21, 3), dtype=np.float32)
-        c_lip = np.array([[float(lip_pucker), float(lip_open)]], dtype=np.float32)
+        if lip_close < 1e-3 and lip_open < 1e-3:
+            return np.zeros((1, 21, 3), dtype=np.float32)
+        c_lip = np.array([[float(lip_close), float(lip_open)]], dtype=np.float32)
         lip_in = np.concatenate([self._x_s.reshape(1, 63), c_lip], axis=1)
         d_lip = sess_lip.run(None, {"input": lip_in})[0].reshape(1, 21, 3)
-        return d_lip - self._d_lip_zero
+        return (d_lip - self._d_lip_zero) * self._LIP_KP_MASK
+
+    def _compute_mouth_delta(
+        self, aperture_u: float, vowel_round: float, vowel_spread: float
+    ) -> np.ndarray:
+        """
+        Synthesizes 3D mouth & jaw keypoint offsets across a unified continuous aperture `u in [0..1]`:
+          - `u == 0.0`: Softly closed resting/listening seal & bilabial stops ('m', 'b', 'p').
+          - `u == lip_part_origin_u` (~0.18): Native slightly-parted lips of `scarlett.png` ('s', 'f', 't').
+          - `u > lip_part_origin_u`: Mandible-driven downward drop (`kp 19 +dy`) paired with negative-Z
+            oral-cavity depth (`kp 19 -dz`) and an anchored upper lip (`kp 20`), eliminating the
+            symmetric upper-lip snarl and extruded "wall of teeth" artifact.
+          - Lateral mouth corners (`kp 17`, `kp 18`): Shaped dynamically for rounded back vowels
+            ('oo', 'oh', 'w') vs. spread front vowels ('ee', 'ih', 'eh').
+        """
+        prof = self.profile
+        u = float(np.clip(aperture_u, 0.0, 1.0))
+        origin_u = float(prof["lip_part_origin_u"])
+        d_mouth = np.zeros((1, 21, 3), dtype=np.float32)
+
+        if u < origin_u:
+            close_ratio = (1.0 - (u / max(1e-3, origin_u))) * float(prof["lip_close_idle"])
+            d_mouth += self._retarget_lip(close_ratio, 0.0)
+        else:
+            open_drive = (u - origin_u) / max(1e-3, 1.0 - origin_u)
+            # Mandibular jaw drop (`kp 19 +dy`) + immediate negative-Z depth shift into dark oral cavity
+            d_mouth[0, 19, 1] += open_drive * float(prof["jaw_open_dy_max"])
+            d_mouth[0, 19, 2] -= (open_drive ** 0.60) * float(prof["jaw_oral_dz_depth"])
+            # Keep upper lip & upper incisors anchored at natural height (`kp 20`)
+            d_mouth[0, 20, 1] += open_drive * float(prof["upper_lip_follow_dy"])
+            # Subtle organic lower jawline & cheek follow-through (`kp 7`, `kp 3`)
+            jaw_follow = open_drive * float(prof["jawline_follow_dy"])
+            d_mouth[0, 7, 1] += jaw_follow
+            d_mouth[0, 3, 1] += jaw_follow * 0.58
+
+        # Vowel corner shaping (`kp 17` left corner, `kp 18` right corner) gated by active aperture
+        corner_gate = min(1.0, u / max(1e-3, origin_u * 0.85))
+        if corner_gate > 1e-3:
+            rnd = float(np.clip(vowel_round, 0.0, 1.0)) * corner_gate
+            spr = float(np.clip(vowel_spread, 0.0, 1.0)) * corner_gate
+            if rnd > 1e-3:
+                dx_round = rnd * float(prof["vowel_round_dx_max"])
+                dz_push = rnd * float(prof["vowel_round_dz_push"])
+                d_mouth[0, 17, 0] += dx_round
+                d_mouth[0, 18, 0] -= dx_round
+                d_mouth[0, 19, 2] -= dz_push
+                d_mouth[0, 20, 2] -= dz_push
+                d_mouth[0, 20, 1] += rnd * 0.0006
+            if spr > 1e-3:
+                dx_spread = spr * float(prof["vowel_spread_dx_max"])
+                d_mouth[0, 17, 0] -= dx_spread
+                d_mouth[0, 18, 0] += dx_spread
+                d_mouth[0, 17, 1] -= spr * 0.0010
+                d_mouth[0, 18, 1] -= spr * 0.0010
+
+        return d_mouth
 
     def _run_spade_generator(self, kp_driving: np.ndarray) -> np.ndarray:
         with self._infer_lock:
@@ -678,18 +775,15 @@ class LivePortraitEngine:
             return self._base_rgb_512
 
     # ------------------------------------------------------------------
-    # EMOTION STATE & REAL-TIME AUDIO VISEME EXTRACTION
+    # STUDIO LIGHTING PALETTE & REAL-TIME AUDIO VISEME EXTRACTION
     # ------------------------------------------------------------------
     def load_emotion(self, emotion: str) -> bool:
         """
-        Updates the target 3D neural expression preset and studio lighting palette for `emotion`
-        on the primary `calypso.png` portrait.
+        Updates the studio backdrop lighting palette for `emotion` while keeping Scarlett on
+        her single canonical natural behavioral rig.
         """
         clean = (emotion or "neutral").lower().strip().replace(" ", "_").replace("-", "_")
         self.current_emotion = clean
-
-        preset = EMOTION_NEURAL_PRESETS.get(clean, EMOTION_NEURAL_PRESETS["neutral"])
-        self._tgt_emo_vec = np.array(preset, dtype=np.float32)
 
         low_rgb, high_rgb = EMOTION_STUDIO_PALETTE.get(clean, EMOTION_STUDIO_PALETTE["neutral"])
         self._tgt_bg_low = np.array(low_rgb, dtype=np.float32)
@@ -699,133 +793,294 @@ class LivePortraitEngine:
             self.start()
         return True
 
-    def _extract_viseme_targets(self) -> Tuple[float, float, bool]:
+    def _extract_viseme_targets(self) -> Tuple[float, float, float, bool]:
         """
-        Computes `(target_jaw_open [0..1], target_lip_spread [-0.4..0.6], is_speaking)`
-        from AudioEngine's real-time TTS buffer.
+        Computes `(target_aperture_u [0..1], target_vowel_round [0..1], target_vowel_spread [0..1], is_speaking)`
+        from AudioEngine's real-time TTS buffer using phrase-adaptive F1/F2 formant & consonant analysis:
+          - `F1` (`310–1080 Hz`) drives anatomical mandibular opening ('ah', 'eh', 'oh').
+          - Low voice murmur (`90–310 Hz`) without oral F1/F2 resonance pulls `u` closed on bilabials ('m', 'b').
+          - High frication (`3100–8500 Hz`) caps `u` to a natural slight part on sibilants ('s', 'sh', 'f', 't').
+          - `F2` balance (`650–1350 Hz` vs. `1750–3000 Hz`) separates rounded ('oo', 'oh') vs. spread ('ee', 'ih') vowels.
         """
         now = time.time()
         samples, sr, ts, source = AudioEngine.get_vis_snapshot()
-        if (now - ts) > 0.11 or source != "voice":
-            return 0.0, 0.0, False
+        if (now - ts) > 0.11 or source != "voice" or samples.size == 0:
+            return 0.0, 0.0, 0.0, False
 
         rms = float(np.sqrt(np.mean(samples ** 2)))
-        if rms < 1e-4:
-            return 0.0, 0.0, False
+        if rms < 4.0e-4:
+            # Plosive stop gap or inter-phrase silence within an active TTS stream
+            still_voiced_turn = AudioEngine.is_speaking_event.is_set()
+            return 0.0, 0.0, 0.0, still_voiced_turn
 
-        windowed = samples * np.hanning(samples.size)
-        spec = np.abs(np.fft.rfft(windowed))
+        # Phrase-adaptive RMS normalizer so articulation stays crisp across master_volume & prosodic declination
+        if rms > self._vocal_peak_ref:
+            self._vocal_peak_ref = self._vocal_peak_ref * 0.78 + rms * 0.22
+        else:
+            self._vocal_peak_ref = self._vocal_peak_ref * 0.965 + max(0.024, rms * 1.45) * 0.035
+        self._vocal_peak_ref = float(np.clip(self._vocal_peak_ref, 0.020, 0.220))
+        ref = self._vocal_peak_ref
+
+        if samples.size == 1024:
+            windowed = samples * self._fft_window_1024
+            norm = self._fft_norm_1024
+        else:
+            win = np.hanning(samples.size).astype(np.float32)
+            windowed = samples * win
+            norm = float(max(1.0, 0.5 * np.sum(win)))
+
+        spec = np.abs(np.fft.rfft(windowed)) / norm
         freqs = np.fft.rfftfreq(samples.size, d=1.0 / float(max(8000, sr)))
 
-        vowel_mask = (freqs >= 180) & (freqs <= 850)
-        formant_mask = (freqs >= 1200) & (freqs <= 4500)
+        m_f0 = (freqs >= 90.0) & (freqs < 310.0)
+        m_f1 = (freqs >= 310.0) & (freqs <= 1080.0)
+        m_lf2 = (freqs >= 650.0) & (freqs <= 1350.0)
+        m_hf2 = (freqs >= 1750.0) & (freqs <= 3000.0)
+        m_fric = (freqs >= 3100.0) & (freqs <= 8500.0)
 
-        vowel_energy = float(np.mean(spec[vowel_mask])) if np.any(vowel_mask) else 0.0
-        formant_energy = float(np.mean(spec[formant_mask])) if np.any(formant_mask) else 0.0
+        rms_n = rms / ref
+        if rms_n < 0.055:
+            return 0.0, 0.0, 0.0, True
 
-        jaw_target = min(1.0, (rms * 5.2) + (vowel_energy * 0.14))
-        ratio = formant_energy / max(1e-4, vowel_energy + formant_energy)
-        spread_target = max(-0.35, min(0.50, (ratio - 0.35) * 1.4))
-        return jaw_target, spread_target, True
+        f0_n = (float(np.sqrt(np.mean(spec[m_f0] ** 2))) / ref) if np.any(m_f0) else 0.0
+        f1_n = (float(np.sqrt(np.mean(spec[m_f1] ** 2))) / ref) if np.any(m_f1) else 0.0
+        lf2_n = (float(np.sqrt(np.mean(spec[m_lf2] ** 2))) / ref) if np.any(m_lf2) else 0.0
+        hf2_n = (float(np.sqrt(np.mean(spec[m_hf2] ** 2))) / ref) if np.any(m_hf2) else 0.0
+        fric_n = (float(np.sqrt(np.mean(spec[m_fric] ** 2))) / ref) if np.any(m_fric) else 0.0
+
+        back_e = lf2_n
+        front_e = hf2_n * 4.2  # Compensates natural ~6 dB/octave glottal roll-off
+
+        # F1 drives wide open vowels ('ah', 'eh'); F2 + RMS sustain conversational opening on high vowels ('ee', 'oo')
+        u_raw = f1_n * 2.75 + (back_e + front_e) * 0.85 + rms_n * 0.26
+
+        # Bilabial & nasal murmur closure ('m', 'b', 'n'): strong low voice-bar without oral F1/F2 resonance
+        murmur_ratio = f0_n / max(1e-3, f0_n + 3.2 * f1_n + 4.5 * (back_e + front_e))
+        if murmur_ratio > 0.68:
+            u_raw *= max(0.08, 1.0 - (murmur_ratio - 0.68) * 3.0)
+
+        # Sibilant & labiodental fricative aperture cap ('s', 'z', 'sh', 'f', 't')
+        sib_ratio = (fric_n * 9.0) / max(1e-3, f1_n + front_e * 0.5 + fric_n * 9.0)
+        u_target = float(np.clip(u_raw, 0.0, 1.0))
+        if sib_ratio > 0.42:
+            sib_blend = min(1.0, (sib_ratio - 0.42) * 1.8)
+            u_target = u_target * (1.0 - sib_blend) + min(u_target, 0.22) * sib_blend
+
+        # Back-vowel rounding ('oo', 'oh', 'w') vs. front-vowel lateral spread ('ee', 'ih', 'eh')
+        tot_f2 = max(1e-3, back_e + front_e)
+        voiced_gate = min(1.0, rms_n * 1.5) * (1.0 - min(1.0, sib_ratio))
+        round_target = float(np.clip((back_e / tot_f2 - 0.54) * 2.6, 0.0, 1.0)) * voiced_gate
+        spread_target = float(np.clip((front_e / tot_f2 - 0.55) * 2.5, 0.0, 1.0)) * voiced_gate
+        return u_target, round_target, spread_target, True
 
     # ------------------------------------------------------------------
-    # BACKGROUND NEURAL WORKER THREAD (3D KEYPOINTS + SPADE GENERATOR)
+    # SINGLE-PROFILE BEHAVIORAL RIG (POISE, BREATH, BLINK, PROSODY)
     # ------------------------------------------------------------------
-    def _compute_driving_keypoints(self, now: float) -> np.ndarray:
-        """
-        Combines:
-        1. Smoothly interpolated emotional 3D pose & expression preset (`EMOTION_NEURAL_PRESETS`)
-        2. Somatic breathing & speech-synced head rhythm
-        3. Stochastic anatomical eye blinking (`stitching_eye.onnx`)
-        4. Real-time JoyVASA acoustic lip & jaw retargeting (`stitching_lip.onnx`)
-        5. Boundary locking (`stitching.onnx`)
-        """
-        # 1. Smoothly interpolate emotional preset vector
-        self._cur_emo_vec = self._cur_emo_vec * 0.86 + self._tgt_emo_vec * 0.14
-        smile, brow, emo_eye_l, emo_eye_r, emo_eye_widen, p_off, y_off, r_off, rest_lip = self._cur_emo_vec
-
-        # 2. Update audio viseme envelope
-        jaw_t, spread_t, speaking = self._extract_viseme_targets()
-        self._speaking = speaking
-        if jaw_t > self._jaw_open:
-            self._jaw_open = self._jaw_open * 0.60 + jaw_t * 0.70
-        else:
-            self._jaw_open = self._jaw_open * 0.65 + jaw_t * 0.35
-        self._lip_spread = self._lip_spread * 0.62 + spread_t * 0.38
-
-        # 3. Update stochastic eye blink state
-        if not self._is_blinking and (now - self._last_blink_time) >= self._next_blink_interval:
+    def _maybe_trigger_blink(self, now: float, p_chance_extra: float = 0.0):
+        if self._is_blinking:
+            return
+        should_blink = (now - self._last_blink_time) >= self._next_blink_interval
+        if not should_blink and p_chance_extra > 0.0 and (now - self._last_blink_time) > 0.9:
+            should_blink = random.random() < p_chance_extra
+        if should_blink:
             self._is_blinking = True
-            self._blink_phase = 0.0
+            self._blink_start_time = now
+            self._blink_duration = random.uniform(0.145, 0.185)
             self._last_blink_time = now
             if self._double_blink_pending:
                 self._double_blink_pending = False
-                self._next_blink_interval = random.uniform(2.8, 5.4)
-            elif random.random() < 0.18:
+                self._next_blink_interval = random.uniform(2.8, 5.6)
+            elif random.random() < 0.16:
                 self._double_blink_pending = True
-                self._next_blink_interval = 0.22
+                self._next_blink_interval = random.uniform(0.20, 0.27)
             else:
-                self._next_blink_interval = random.uniform(2.6, 5.4)
+                self._next_blink_interval = random.uniform(2.4, 5.6)
 
-        blink_amount = 0.0
-        if self._is_blinking:
-            self._blink_phase += 0.34  # crisp ~145ms natural blink cycle
-            if self._blink_phase >= math.pi:
-                self._is_blinking = False
-                self._blink_phase = 0.0
-            else:
-                blink_amount = math.sin(self._blink_phase)
+    def _compute_blink_curve(self, now: float) -> float:
+        """
+        Asymmetric human eyelid velocity profile: crisp downward closure (~33% of duration)
+        followed by a smooth cushioned upward opening (~67% of duration).
+        """
+        if not self._is_blinking:
+            return 0.0
+        u = (now - self._blink_start_time) / max(0.08, self._blink_duration)
+        if u >= 1.0:
+            self._is_blinking = False
+            return 0.0
+        split = 0.33
+        if u < split:
+            phase = (u / split) * (0.5 * math.pi)
+            return math.sin(phase)
+        rem = (u - split) / (1.0 - split)
+        return 0.5 * (1.0 + math.cos(rem * math.pi))
 
-        # 4. Head pose with somatic breathing & speech cadence
-        speech_nod = math.sin(now * 6.2) * 1.4 * self._jaw_open if speaking else 0.0
-        speech_yaw = math.cos(now * 3.4) * 0.9 * self._jaw_open if speaking else 0.0
-        breath_pitch = math.sin(now * 1.6) * 0.55
+    def _update_poise_spring(self, now: float, dt: float):
+        """
+        Updates Scarlett's resting head & postural poise via a critically-damped spring filter,
+        selecting gentle new listening postures every few seconds and softly centering during speech.
+        """
+        prof = self.profile
+        if now >= self._next_poise_shift:
+            p_lo, p_hi = prof["idle_pitch_range_deg"]
+            y_lo, y_hi = prof["idle_yaw_range_deg"]
+            r_lo, r_hi = prof["idle_roll_range_deg"]
+            tx_lo, tx_hi = prof["idle_tx_range"]
+            ty_lo, ty_hi = prof["idle_ty_range"]
 
-        pitch_d = self._pitch_base + p_off + breath_pitch + speech_nod
-        yaw_d = self._yaw_base + y_off + speech_yaw
-        roll_d = self._roll_base + r_off + math.sin(now * 0.9) * 0.45
+            # Triangular sampling favors natural near-center poise with occasional expressive head tilts
+            tgt_p = random.triangular(p_lo, p_hi, 0.0)
+            tgt_y = random.triangular(y_lo, y_hi, 0.0)
+            # Natural human head kinematics couple subtle roll with yaw turns
+            tgt_r = random.triangular(r_lo, r_hi, -0.25 * tgt_y)
+            tgt_tx = random.triangular(tx_lo, tx_hi, 0.0012 * tgt_y)
+            tgt_ty = random.triangular(ty_lo, ty_hi, 0.0)
 
-        # 5. Construct 3D expression offset on canonical keypoints (smile, cheeks, brows, lip spread)
-        exp_mod = self._exp_base.copy()
-        eff_smile = float(smile) + float(self._lip_spread) * (0.45 if speaking else 0.0)
-        if abs(eff_smile) > 0.01:
-            # KP 17 (left lip corner), KP 18 (right lip corner), KP 3/4 (cheeks)
-            exp_mod[0, 17, 0] -= eff_smile * 0.011
-            exp_mod[0, 17, 1] -= max(0.0, eff_smile) * 0.012 - min(0.0, eff_smile) * 0.008
-            exp_mod[0, 18, 0] += eff_smile * 0.011
-            exp_mod[0, 18, 1] -= max(0.0, eff_smile) * 0.012 - min(0.0, eff_smile) * 0.008
-            exp_mod[0, 3, 1] -= eff_smile * 0.005
-            exp_mod[0, 4, 1] -= eff_smile * 0.005
+            shift_mag = abs(tgt_y - float(self._poise_tgt[1]))
+            self._poise_tgt = np.array([tgt_p, tgt_y, tgt_r, tgt_tx, tgt_ty], dtype=np.float32)
+            self._next_poise_shift = now + random.uniform(3.2, 6.8)
 
-        if abs(brow) > 0.01:
-            # KP 1 (left brow), KP 2 (right brow)
-            exp_mod[0, 1, 1] -= float(brow) * 0.010
-            exp_mod[0, 2, 1] -= float(brow) * 0.010
+            # Humans frequently blink right as they initiate a larger head-pose shift
+            if shift_mag > 3.0:
+                self._maybe_trigger_blink(now, p_chance_extra=0.45)
 
-        x_d = self._transform_keypoint(
-            self._kp_can, pitch_d, yaw_d, roll_d, self._t_base, exp_mod, self._scale_base
+        # Gently bring poise slightly closer to attentive center while actively speaking
+        atten = 1.0 - 0.32 * self._speech_presence
+        eff_tgt = self._poise_tgt * atten
+
+        # Critically-damped 2nd-order spring integration (omega = 2.1 rad/s -> silky ~1.5s glide)
+        omega = 2.1
+        sub_dt = min(0.08, max(0.005, dt))
+        accel = (omega * omega) * (eff_tgt - self._poise_cur) - (2.0 * omega) * self._poise_vel
+        self._poise_vel += accel * sub_dt
+        self._poise_cur += self._poise_vel * sub_dt
+
+    def _compute_driving_keypoints(self, now: float) -> np.ndarray:
+        """
+        Synthesizes 3D driving keypoints on Scarlett's canonical single-profile rig:
+        1. Critically-damped stochastic listening poise + non-repeating multi-harmonic drift
+        2. Somatic respiratory rhythm (~14 breaths/min)
+        3. Phrase-level conversational prosody & syllable-stress head momentum
+        4. Asymmetric anatomical blinking & subtle eye engagement (`stitching_eye.onnx`)
+        5. Normalized real-time syllable & vowel lip retargeting (`stitching_lip.onnx`)
+        """
+        prof = self.profile
+        dt = min(0.10, max(0.005, now - self._last_step_time))
+        self._last_step_time = now
+        t_rel = now + self._phase_seed
+
+        # 1. Update acoustic viseme & phrase/accent prosody envelopes (weights strictly sum to 1.0)
+        jaw_t, round_t, spread_t, speaking = self._extract_viseme_targets()
+        was_speaking = self._speaking
+        self._speaking = speaking
+
+        if speaking and not was_speaking:
+            # Occasional natural blink at speech onset
+            self._maybe_trigger_blink(now, p_chance_extra=0.25)
+
+        if jaw_t > self._jaw_open:
+            # Crisp upward syllable opening
+            self._jaw_open = self._jaw_open * 0.35 + jaw_t * 0.65
+        elif speaking:
+            # Responsive inter-syllable consonant closure ('m', 'b', 'p') while actively speaking
+            self._jaw_open = self._jaw_open * 0.46 + jaw_t * 0.54
+        else:
+            # Cushioned natural glide into softly-closed listening rest at phrase end
+            self._jaw_open = self._jaw_open * 0.68 + jaw_t * 0.32
+        if self._jaw_open < 1.5e-3 and jaw_t == 0.0:
+            self._jaw_open = 0.0
+        self._jaw_open = float(np.clip(self._jaw_open, 0.0, 1.0))
+
+        self._vowel_round = float(np.clip(self._vowel_round * 0.58 + round_t * 0.42, 0.0, 1.0))
+        self._vowel_spread = float(np.clip(self._vowel_spread * 0.58 + spread_t * 0.42, 0.0, 1.0))
+
+        # Phrase-level speech presence stays smoothly aloft across consonant closures & brief pauses
+        pres_target = 1.0 if speaking else 0.0
+        if pres_target > self._speech_presence:
+            self._speech_presence = self._speech_presence * 0.78 + pres_target * 0.22
+        else:
+            self._speech_presence = self._speech_presence * 0.92 + pres_target * 0.08
+
+        # Syllable stress accent detector (tracks emphatic vocal peaks above running baseline)
+        self._jaw_baseline = self._jaw_baseline * 0.90 + jaw_t * 0.10
+        raw_accent = min(1.0, max(0.0, (jaw_t - self._jaw_baseline * 0.65) * 1.9)) if speaking else 0.0
+        if raw_accent > self._vocal_accent:
+            self._vocal_accent = self._vocal_accent * 0.48 + raw_accent * 0.52
+        else:
+            self._vocal_accent = self._vocal_accent * 0.78 + raw_accent * 0.22
+
+        # 2. Update stochastic poise spring & continuous non-repeating irrational-harmonic micro-drift
+        self._update_poise_spring(now, dt)
+        poise_p, poise_y, poise_r, poise_tx, poise_ty = self._poise_cur
+
+        drift_p = prof["drift_pitch_deg"] * (
+            0.62 * math.sin(t_rel * 0.53) + 0.38 * math.sin(t_rel * 0.857 + 1.3)
+        )
+        drift_y = prof["drift_yaw_deg"] * (
+            0.65 * math.sin(t_rel * 0.37 + 0.7) + 0.35 * math.cos(t_rel * 0.618)
+        )
+        drift_r = prof["drift_roll_deg"] * (
+            0.60 * math.sin(t_rel * 0.43 + 2.1) + 0.40 * math.sin(t_rel * 0.707)
         )
 
-        # 6. Neural Eye Retargeting (stitching_eye.onnx)
-        # Full anatomical eyelid closure occurs at e_left = e_right = 0.38
-        e_l = max(float(emo_eye_l), blink_amount * 0.38)
-        e_r = max(float(emo_eye_r), blink_amount * 0.38)
-        e_w = float(emo_eye_widen) * (1.0 - blink_amount)
-        d_eye = self._retarget_eye(e_l, e_r, e_w)
+        # Somatic breathing (~4.25s cycle)
+        breath_wave = math.sin(t_rel * prof["breath_rate_rad"])
+        breath_p = -prof["breath_pitch_deg"] * breath_wave
+        breath_ty = -prof["breath_ty"] * breath_wave
 
-        # 7. Neural Lip Retargeting (stitching_lip.onnx)
-        # Map jaw_open [0..1] to natural conversational lip opening [0.0 .. 0.21]
-        lip_open_val = max(float(rest_lip), self._jaw_open * 0.21)
-        lip_pucker_val = max(0.0, -float(self._lip_spread) * 0.19) if speaking else 0.0
-        d_lip = self._retarget_lip(lip_pucker_val, lip_open_val)
+        # 3. Conversational prosody head motion (smooth momentum, never jerks between syllables)
+        sp = self._speech_presence
+        acc = self._vocal_accent
+        prosody_p = sp * prof["speech_pitch_lift_deg"] + acc * prof["speech_nod_accent_deg"]
+        prosody_y = sp * prof["speech_yaw_sway_deg"] * (
+            0.65 * math.sin(t_rel * 1.35) + 0.35 * math.cos(t_rel * 2.18 + 0.9)
+        )
+        prosody_r = sp * prof["speech_roll_sway_deg"] * (
+            0.60 * math.sin(t_rel * 1.08 + 0.5) + 0.40 * math.sin(t_rel * 1.82)
+        )
+        prosody_tx = 0.0014 * prosody_y
+        prosody_ty = acc * prof["speech_ty_accent"]
 
-        # 8. Neural Stitching (stitching.onnx)
+        pitch_d = self._pitch_base + poise_p + drift_p + breath_p + prosody_p
+        yaw_d = self._yaw_base + poise_y + drift_y + prosody_y
+        roll_d = self._roll_base + poise_r + drift_r + prosody_r
+
+        t_mod = self._t_base.copy()
+        t_mod[0, 0] += poise_tx + prosody_tx
+        t_mod[0, 1] += poise_ty + breath_ty + prosody_ty
+
+        x_d = self._transform_keypoint(
+            self._kp_can, pitch_d, yaw_d, roll_d, t_mod, self._exp_base, self._scale_base
+        )
+
+        # 4. Anatomical Blinking & Micro-Expression Eye Engagement (`stitching_eye.onnx`)
+        self._maybe_trigger_blink(now)
+        blink_val = self._compute_blink_curve(now)
+
+        # Subtle organic interplay between warm lower-lid squint and attentive listening openness
+        eye_mood_wave = math.sin(t_rel * 0.47 + 1.1)
+        tgt_squint = prof["soft_squint_max"] * max(0.0, 0.35 * eye_mood_wave + 0.65 * acc)
+        tgt_widen = prof["attentive_widen_max"] * max(0.0, -0.55 * eye_mood_wave + 0.45 * sp * (1.0 - acc))
+        self._eye_squint_cur = self._eye_squint_cur * 0.85 + tgt_squint * 0.15
+        self._eye_widen_cur = self._eye_widen_cur * 0.85 + tgt_widen * 0.15
+
+        e_close = max(self._eye_squint_cur, blink_val * prof["blink_close_max"])
+        e_widen = self._eye_widen_cur * (1.0 - blink_val)
+        d_eye = self._retarget_eye(e_close, e_close, e_widen)
+
+        # 5. Calibrated 3D Mandibular, Oral-Depth & Lip-Closure Mouth Articulation
+        d_lip = self._compute_mouth_delta(self._jaw_open, self._vowel_round, self._vowel_spread)
+
+        # 6. Combine 3D pose + retargeting deltas without clamping head/neck freedom
         x_d_combined = x_d + d_eye + d_lip
-        return self._stitch_keypoints(self._x_s, x_d_combined)
+        stitch_blend = float(prof.get("stitch_blend", 0.0))
+        if stitch_blend > 1e-3:
+            stitched = self._stitch_keypoints(self._x_s, x_d_combined)
+            return x_d_combined * (1.0 - stitch_blend) + stitched * stitch_blend
+        return x_d_combined
 
     @staticmethod
     def _is_vram_lock_busy() -> bool:
-        """Non-blocking check whether a heavy SDXL or MusicGen job currently holds `gpu_vram_lock`."""
+        """Non-blocking check whether a heavy SDXL, Kokoro, Whisper, or MusicGen job holds `gpu_vram_lock`."""
         acquired = gpu_vram_lock.acquire(blocking=False)
         if acquired:
             gpu_vram_lock.release()
@@ -835,23 +1090,29 @@ class LivePortraitEngine:
     def _neural_worker_loop(self):
         """
         Dedicated background thread running the FasterLivePortrait ONNX + CUDA FP16 SPADE pipeline
-        at ~24 FPS without ever blocking the Tkinter UI thread.
+        at ~25 FPS without ever blocking the Tkinter UI thread or contending with `gpu_vram_lock`.
         """
         while self.running:
             t0 = time.time()
             if self.onnx_ready and self._x_s is not None:
                 try:
-                    # Yield GPU cleanly while SDXL or MusicGen holds gpu_vram_lock
-                    if not self._is_vram_lock_busy():
-                        x_d = self._compute_driving_keypoints(t0)
-                        if (
-                            self._last_rendered_xd is None
-                            or float(np.max(np.abs(x_d - self._last_rendered_xd))) > 8e-5
-                        ):
-                            rgb = self._run_spade_generator(x_d)
-                            with self._frame_lock:
-                                self._latest_neural_rgb = rgb
-                            self._last_rendered_xd = x_d
+                    # Non-blocking gpu_vram_lock acquisition: yields immediately if SDXL/MusicGen/TTS holds VRAM,
+                    # and holds the lock across the ~40ms SPADE pass to prevent mid-frame VRAM collisions.
+                    if gpu_vram_lock.acquire(blocking=False):
+                        try:
+                            x_d = self._compute_driving_keypoints(t0)
+                            if (
+                                self._last_rendered_xd is None
+                                or float(np.max(np.abs(x_d - self._last_rendered_xd))) > 1.5e-5
+                            ):
+                                rgb = self._run_spade_generator(x_d)
+                                bg_mask = self._compute_exterior_studio_mask(rgb)
+                                with self._frame_lock:
+                                    self._latest_neural_rgb = rgb
+                                    self._latest_bg_mask = bg_mask
+                                self._last_rendered_xd = x_d
+                        finally:
+                            gpu_vram_lock.release()
                 except Exception as e:
                     logger.debug(f"[LivePortrait] Neural worker frame notice: {e}")
 
@@ -859,12 +1120,15 @@ class LivePortraitEngine:
             sleep_s = max(0.008, 0.040 - elapsed)
             time.sleep(sleep_s)
 
-    def _composite_studio_backdrop(self, frame_rgb: np.ndarray, now: float) -> np.ndarray:
+    def _composite_studio_backdrop(
+        self, frame_rgb: np.ndarray, bg_mask: Optional[np.ndarray], now: float
+    ) -> np.ndarray:
         """
-        Illuminates the exterior studio backdrop of `calypso.png` with Calypso's active
+        Illuminates the dynamic exterior studio backdrop of `scarlett.png` with Scarlett's active
         emotional palette (`EMOTION_STUDIO_PALETTE`) and a vocal-reactive radial backlight halo.
         """
-        if self._ext_bg_mask is None or self._halo_grid is None or self._grad_grid is None:
+        mask = bg_mask if bg_mask is not None else self._ext_bg_mask
+        if mask is None or self._halo_grid is None or self._grad_grid is None:
             return frame_rgb
 
         # Smoothly transition studio backdrop colors across emotional tiers
@@ -885,7 +1149,7 @@ class LivePortraitEngine:
         luma = (0.299 * img_f[..., 0] + 0.587 * img_f[..., 1] + 0.114 * img_f[..., 2])[..., None]
         studio_bg = luma * 0.38 + emo_col * halo_intensity
 
-        composited = img_f * (1.0 - self._ext_bg_mask) + studio_bg * self._ext_bg_mask
+        composited = img_f * (1.0 - mask) + studio_bg * mask
         return np.clip(composited, 0.0, 255.0).astype(np.uint8)
 
     # ------------------------------------------------------------------
@@ -894,6 +1158,7 @@ class LivePortraitEngine:
     def start(self):
         if not self.running and self.target_label is not None:
             self.running = True
+            self._last_step_time = time.time()
             if self._worker_thread is None or not self._worker_thread.is_alive():
                 self._worker_thread = threading.Thread(
                     target=self._neural_worker_loop, name="LivePortraitNeuralWorker", daemon=True
@@ -917,10 +1182,11 @@ class LivePortraitEngine:
         now = time.time()
         with self._frame_lock:
             neural_rgb = self._latest_neural_rgb
+            bg_mask = self._latest_bg_mask
 
         if neural_rgb is not None:
             try:
-                final_rgb = self._composite_studio_backdrop(neural_rgb, now)
+                final_rgb = self._composite_studio_backdrop(neural_rgb, bg_mask, now)
                 pil_frame = Image.fromarray(final_rgb)
                 tk_img = ImageTk.PhotoImage(pil_frame)
                 self.target_label.config(image=tk_img, text="")
