@@ -1,10 +1,10 @@
 # modules/live_portrait_engine.py
 """
-FasterLivePortrait + JoyVASA Real-Time Neural Portrait Engine for Scarlett.
+FasterLivePortrait + JoyVASA Real-Time Neural Portrait Engine for Calypso.
 
 Architecture:
-1. Single Canonical Driver Portrait (`diffusion_models/scarlett.png`):
-   - Extracts and caches Scarlett's 3D appearance feature volume (`appearance_feature_extractor.onnx`,
+1. Single Canonical Driver Portrait (`diffusion_models/calypos.jpeg`):
+   - Extracts and caches Calypso's 3D appearance feature volume (`appearance_feature_extractor.onnx`,
      shape `[1, 32, 16, 64, 64]`) and canonical 21-point 3D implicit keypoints (`motion_extractor.onnx`)
      once at startup.
 2. Full ONNX + CUDA FP16 FasterLivePortrait Synthesis Pipeline (`liveportrait_models/`):
@@ -21,7 +21,7 @@ Architecture:
    - Focuses all motion physics on a single finely calibrated behavioral rig (`DEFAULT_PORTRAIT_PROFILE`)
      featuring spring-smoothed stochastic head poise, non-repeating multi-harmonic drift, somatic
      breathing, and phrase-level conversational prosody/momentum without `stitching.onnx` neck clamping.
-   - Computes a dynamic hair-preserving studio matte per neural frame and illuminates Scarlett's
+   - Computes a dynamic hair-preserving studio matte per neural frame and illuminates Calypso's
      backdrop using the active emotional color palette (`EMOTION_STUDIO_PALETTE`).
 """
 
@@ -42,7 +42,7 @@ from modules.audio import AudioEngine
 from modules.config import config
 from modules.gpu_lock import gpu_vram_lock
 
-logger = logging.getLogger("Scarlett.LivePortrait")
+logger = logging.getLogger("Calypso.LivePortrait")
 
 try:
     import onnx
@@ -115,7 +115,7 @@ EMOTION_STUDIO_PALETTE: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, in
     "countess_lovelace": ((192, 132, 252), (56, 189, 248)),
 }
 
-# Canonical Single-Profile Behavioral Rig Parameters for `scarlett.png`
+# Canonical Single-Profile Behavioral Rig Parameters for `calypso.jpg`
 DEFAULT_PORTRAIT_PROFILE: Dict[str, Any] = {
     # Stochastic listening poise bounds (smoothly wandered every 3.2 - 6.8s)
     "idle_pitch_range_deg": (-2.2, 2.4),
@@ -146,7 +146,7 @@ DEFAULT_PORTRAIT_PROFILE: Dict[str, Any] = {
 
     # 3D Mandibular, Oral-Depth & Lip-Closure Articulation Bounds
     "lip_close_idle": 0.105,        # Softly closed resting/listening lip seal via `stitching_lip.onnx`
-    "lip_part_origin_u": 0.18,      # Aperture point matching `scarlett.png`'s native slightly-parted lips
+    "lip_part_origin_u": 0.18,      # Aperture point matching `calypso.png`'s native slightly-parted lips
     "jaw_open_dy_max": 0.0185,      # Mandibular downward travel (`kp 19 +dy`) without upper-lip snarl
     "jaw_oral_dz_depth": 0.0088,    # Negative-Z depth shift (`kp 19 -dz`) into dark oral cavity (prevents wall of teeth)
     "upper_lip_follow_dy": 0.0020,  # Subtle downward upper-lip anchor (`kp 20 +dy`) keeping upper teeth natural height
@@ -321,8 +321,8 @@ class _TorchCUDAWarpingSpade:
 
 class LivePortraitEngine:
     """
-    Real-time FasterLivePortrait + JoyVASA animator driving `diffusion_models/scarlett.png`
-    with a single fluid behavioral profile across Scarlett's live TTS voice stream.
+    Real-time FasterLivePortrait + JoyVASA animator driving `diffusion_models/calypso.jpeg`
+    with a single fluid behavioral profile across Calypos's live TTS voice stream.
     """
 
     _DILATE_15 = np.ones((15, 15), dtype=np.uint8)
@@ -352,9 +352,9 @@ class LivePortraitEngine:
         self.symbolic_fallback_cb = symbolic_fallback_cb
         self.profile = dict(DEFAULT_PORTRAIT_PROFILE)
 
-        # Primary canonical portrait: diffusion_models/scarlett.png
+        # Primary canonical portrait: diffusion_models/calypso.jpeg
         primary_face = getattr(config, "DIFFUSION_MODELS_DIR", config.BASE_DIR / "diffusion_models") / getattr(
-            config, "SOURCE_FACE_IMAGE", "scarlett.png"
+            config, "SOURCE_FACE_IMAGE", "calypso.jpeg"
         )
         if not primary_face.is_file():
             primary_face = self.driver_dir / "neutral.png"
@@ -365,7 +365,7 @@ class LivePortraitEngine:
         self.current_emotion = "neutral"
         self.native_size = (512, 512)
 
-        # Canonical source portrait state (extracted once from scarlett.png)
+        # Canonical source portrait state (extracted once from calypso.jpeg)
         self._base_rgb_512: Optional[np.ndarray] = None
         self._ext_bg_mask: Optional[np.ndarray] = None
         self._halo_grid: Optional[np.ndarray] = None
@@ -446,7 +446,7 @@ class LivePortraitEngine:
         return all((self.models_dir / fname).is_file() for fname in REQUIRED_ONNX_FILES)
 
     def _init_primary_portrait_and_onnx(self):
-        # 1. Load primary portrait (diffusion_models/scarlett.png) and compute initial studio backdrop matte
+        # 1. Load primary portrait (diffusion_models/calypos.jpeg) and compute initial studio backdrop matte
         if self.primary_portrait_path and self.primary_portrait_path.is_file():
             pil_img = Image.open(self.primary_portrait_path).convert("RGB")
             img_512 = pil_img.resize(self.native_size, Image.LANCZOS)
@@ -499,7 +499,7 @@ class LivePortraitEngine:
                 )
                 logger.info(f"[LivePortrait] Initialized ONNX Runtime SPADE Warper ({active_providers}).")
 
-            # 3. Extract canonical 3D appearance volume & keypoints once for scarlett.png
+            # 3. Extract canonical 3D appearance volume & keypoints once for calypos.jpeg
             if pil_img is not None:
                 img_256 = np.asarray(pil_img.resize((256, 256), Image.LANCZOS), dtype=np.float32) / 255.0
                 inp_256 = img_256.transpose(2, 0, 1)[None, ...]
@@ -547,7 +547,7 @@ class LivePortraitEngine:
                     None, {"input": np.concatenate([xs_flat, np.zeros((1, 3), dtype=np.float32)], axis=1)}
                 )[0].reshape(1, 21, 3)
 
-                # Warm up the neural generator with Scarlett's softly-closed idle listening pose
+                # Warm up the neural generator with Calypso's softly-closed idle listening pose
                 x_s_idle = self._x_s + self._compute_mouth_delta(0.0, 0.0, 0.0)
                 with gpu_vram_lock:
                     self._latest_neural_rgb = self._run_spade_generator(x_s_idle)
@@ -569,7 +569,7 @@ class LivePortraitEngine:
         """
         Computes a dynamic, hair-wisp-preserving studio backdrop matte (~0.5ms) for `rgb_512`.
         Combines downsampled top-corner floodfill with chroma-proximity feathering against the
-        studio backdrop so Scarlett's moving hair, face, necklace, and red dress never ghost or clip.
+        studio backdrop so Calypso's moving hair, face, necklace, and red dress never ghost or clip.
         """
         img_u8 = rgb_512.astype(np.uint8)
         small = cv2.resize(img_u8, (128, 128), interpolation=cv2.INTER_AREA)
@@ -712,7 +712,7 @@ class LivePortraitEngine:
         """
         Synthesizes 3D mouth & jaw keypoint offsets across a unified continuous aperture `u in [0..1]`:
           - `u == 0.0`: Softly closed resting/listening seal & bilabial stops ('m', 'b', 'p').
-          - `u == lip_part_origin_u` (~0.18): Native slightly-parted lips of `scarlett.png` ('s', 'f', 't').
+          - `u == lip_part_origin_u` (~0.18): Native slightly-parted lips of `calypos.jpeg` ('s', 'f', 't').
           - `u > lip_part_origin_u`: Mandible-driven downward drop (`kp 19 +dy`) paired with negative-Z
             oral-cavity depth (`kp 19 -dz`) and an anchored upper lip (`kp 20`), eliminating the
             symmetric upper-lip snarl and extruded "wall of teeth" artifact.
@@ -779,7 +779,7 @@ class LivePortraitEngine:
     # ------------------------------------------------------------------
     def load_emotion(self, emotion: str) -> bool:
         """
-        Updates the studio backdrop lighting palette for `emotion` while keeping Scarlett on
+        Updates the studio backdrop lighting palette for `emotion` while keeping Calypso on
         her single canonical natural behavioral rig.
         """
         clean = (emotion or "neutral").lower().strip().replace(" ", "_").replace("-", "_")
@@ -916,7 +916,7 @@ class LivePortraitEngine:
 
     def _update_poise_spring(self, now: float, dt: float):
         """
-        Updates Scarlett's resting head & postural poise via a critically-damped spring filter,
+        Updates Calypso's resting head & postural poise via a critically-damped spring filter,
         selecting gentle new listening postures every few seconds and softly centering during speech.
         """
         prof = self.profile
@@ -956,7 +956,7 @@ class LivePortraitEngine:
 
     def _compute_driving_keypoints(self, now: float) -> np.ndarray:
         """
-        Synthesizes 3D driving keypoints on Scarlett's canonical single-profile rig:
+        Synthesizes 3D driving keypoints on Calypso's canonical single-profile rig:
         1. Critically-damped stochastic listening poise + non-repeating multi-harmonic drift
         2. Somatic respiratory rhythm (~14 breaths/min)
         3. Phrase-level conversational prosody & syllable-stress head momentum
@@ -1124,7 +1124,7 @@ class LivePortraitEngine:
         self, frame_rgb: np.ndarray, bg_mask: Optional[np.ndarray], now: float
     ) -> np.ndarray:
         """
-        Illuminates the dynamic exterior studio backdrop of `scarlett.png` with Scarlett's active
+        Illuminates the dynamic exterior studio backdrop of `calypos.jpeg` with Calypso's active
         emotional palette (`EMOTION_STUDIO_PALETTE`) and a vocal-reactive radial backlight halo.
         """
         mask = bg_mask if bg_mask is not None else self._ext_bg_mask
